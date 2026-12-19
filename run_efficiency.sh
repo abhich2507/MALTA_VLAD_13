@@ -30,8 +30,8 @@ SAVE="analysis_results_MP"                    # analysis save name (all steps)
 THRESHOLD=200                            # analysis threshold in e-
 WINDOW_NS=36                                # coincidence time window in ns
 CSV="$SCRIPT_DIR/configs/bkg_rate.csv"
-RES_DIR="Results_pi1GeV"                             # final results dir: CSVs + per-run trees/raw
-OUT_DIR="Plots_pi1GeV"                               # final plots dir: bkg_eff.png/pdf + per-run histos
+RES_DIR="Results_pi1GeV_TR"                             # final results dir: CSVs + per-run trees/raw
+OUT_DIR="Plots_pi1GeV_TR"                               # final plots dir: bkg_eff.png/pdf + per-run histos
 # ------------------------------------------------------------------------------
 
 DO_SIM=true

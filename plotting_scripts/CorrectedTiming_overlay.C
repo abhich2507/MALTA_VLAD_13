@@ -41,9 +41,14 @@ const double T_MIN = 0.0,  T_MAX = 90.0;   // timing histogram range [ns]
 const int    NBINS = 900;
 
 // Custom Gaussian fit windows per sensor S0..S3: [min, max]
-// Matches the fit ranges defined in CorrectedTiming_plane0.C
-const double FIT_MIN[4] = {35.5, 27.5, 19.5, 11.5};
-const double FIT_MAX[4] = {40.5, 32.5, 24.5, 16.5};
+// Peaks after the reverse-order shift below: S0~14, S1~22, S2~30, S3~38 ns.
+const double FIT_MIN[4] = {11.5, 19.5, 27.5, 35.5};
+const double FIT_MAX[4] = {16.5, 24.5, 32.5, 40.5};
+
+// Reverse-order display shift [ns]. The digitizer gives S0 the largest module
+// delay (32 ns) and S3 the smallest (8 ns), so S3 peaks first. For plotting
+// only, flip that order: shift[i] = (i+1)*8 - (4-i)*8 = 8*(2*i-3).
+const double REV_SHIFT[4] = {-24.0, -8.0, 8.0, 24.0};
 // ================================================================
 
 void CorrectedTiming_overlay(const char* resDir = "", const char* save = "",
@@ -113,7 +118,8 @@ void CorrectedTiming_overlay(const char* resDir = "", const char* save = "",
         for (Long64_t e = 0; e < n; e++) {
             t->GetEntry(e);
             int expectedPlaneID = (int)i;
-            if (planeID == expectedPlaneID && timing >= T_MIN && timing <= T_MAX) h[i]->Fill(timing);
+            if (planeID == expectedPlaneID && timing >= T_MIN && timing <= T_MAX)
+                h[i]->Fill(timing + REV_SHIFT[i]);
         }
         f->Close();
         std::cout << "\n" << sensors[i] << " (run " << run << "): in-range entries = " << h[i]->GetEntries() << std::endl;
@@ -174,7 +180,7 @@ void CorrectedTiming_overlay(const char* resDir = "", const char* save = "",
     TLatex ttl;
     ttl.SetNDC();
     ttl.SetTextSize(0.045);
-    ttl.DrawLatex(0.26, 0.93, "MALTA2 Plane-0  Quad Module Corrected Timing");
+    ttl.DrawLatex(0.26, 0.93, "MALTA2 Plane-0 Quad Module Timing");
 
     c->Update();
     gSystem->mkdir(outDir, kTRUE);

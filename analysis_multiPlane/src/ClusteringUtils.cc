@@ -76,14 +76,29 @@ ClusteredHit GetValidCluster(const Cluster& cl, ClusterState& state, const std::
 
     double correctedTiming = timing - state.currentPixY * 0.0125;
 
+    double rawTiming = -999.;
+    double rawCorrTiming = -999.;
+    int rawClSize = static_cast<int>(state.rawCluster.size());
+
+    if (!state.rawCluster.empty())
+    {
+        rawTiming = std::min_element(state.rawCluster.begin(), state.rawCluster.end(),
+                    [](const Hit& a, const Hit& b){ return a.t < b.t; })->t;
+
+        rawCorrTiming = rawTiming - state.currentPixY * 0.0125;
+    }
+
     return {clPlaneID, vertexX, vertexY, clSize, timing, correctedTiming, clMCFlag,
-            comX, comY, trkX, trkY}; 
+        rawTiming, rawCorrTiming, rawClSize,
+        comX, comY, trkX, trkY};
 
 }
 void ResetClusterState(ClusterState& state, FullTrackInfo track)
 {
     state.cluster.clear();
     state.cluster.push_back({track.dutX, track.dutY, track.dutTime});
+    state.rawCluster.clear();
+    state.rawCluster.push_back({track.dutX, track.dutY, track.dutTime});
     state.currentPlaneID  = track.planeID;
     state.currentTrackID  = track.trackID;
     state.currentMCFlag   = track.mcFlag;
@@ -117,6 +132,9 @@ ClusterState BuildClusterState(const std::vector<FullTrackInfo>& track)
     state.currentTrackX   = track.front().trackX; //snip
     state.currentTrackY   = track.front().trackY;
     for (const auto& hit : track)
+    {
         state.cluster.push_back({hit.dutX, hit.dutY, hit.dutTime});
+        state.rawCluster.push_back({hit.dutX, hit.dutY, hit.dutTime});
+    }
     return state;
 }

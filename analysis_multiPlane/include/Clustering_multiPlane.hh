@@ -19,6 +19,7 @@ struct Cluster
 struct ClusterState
 {
     std::vector<Hit>  cluster;
+    std::vector<Hit>  rawCluster;
     double            currentX{};
     double            currentY{};
     int               currentPlaneID{-1};
@@ -37,6 +38,11 @@ struct ClusteredHit
     double timing;
     double corrTiming;
     int mcFlag;
+    //snip
+    double rawTiming{};
+    double rawCorrTiming{};
+    int    rawClSize{};
+
     //snip
     double clusterTrackX; 
     double clusterTrackY;

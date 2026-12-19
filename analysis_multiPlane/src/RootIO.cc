@@ -116,7 +116,8 @@ void FillTrackedTree(std::vector<ClusteredHit> allClusters, TFile* outfile, int 
     TTree *analysisTree = new TTree(Form("analyzedHits_planeZ%d",planeZ), Form("analyzedHits_planeZ%d",planeZ));
     // Variables for branches
     double analysisVertexX, analysisVertexY, timing, correctedTiming,clusterX, clusterY, trackX, trackY;
-    int analysisClSize, clPlaneID, clMCFlag;
+    double rawTiming, rawCorrTiming;
+    int analysisClSize, clPlaneID, clMCFlag, rawClSize;
     // Create branches
     analysisTree->Branch("planeID", &clPlaneID, "planeID/I");
     analysisTree->Branch("analysisVertexX", &analysisVertexX, "analysisVertexX/D");
@@ -129,6 +130,9 @@ void FillTrackedTree(std::vector<ClusteredHit> allClusters, TFile* outfile, int 
     analysisTree->Branch("clusterY", &clusterY, "clusterY/D");
     analysisTree->Branch("trackX", &trackX, "trackX/D");
     analysisTree->Branch("trackY", &trackY, "trackY/D");
+    analysisTree->Branch("rawTiming", &rawTiming, "rawTiming/D");
+    analysisTree->Branch("rawCorrTiming", &rawCorrTiming, "rawCorrTiming/D");
+    analysisTree->Branch("rawClSize", &rawClSize, "rawClSize/I");
 
 
     for (const auto& el : allClusters)
@@ -144,6 +148,9 @@ void FillTrackedTree(std::vector<ClusteredHit> allClusters, TFile* outfile, int 
         clusterY = el.clusterTrackY;
         trackX = el.trackX;
         trackY = el.trackY;
+        rawTiming = el.rawTiming;
+        rawCorrTiming = el.rawCorrTiming;
+        rawClSize = el.rawClSize;
         analysisTree->Fill();
     }
     outfile->cd();  

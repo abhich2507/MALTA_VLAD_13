@@ -34,7 +34,7 @@ cd "$SCRIPT_DIR"
 SIM_FLAGS_CFG="${SIM_FLAGS_CFG:-flags_MP_EIC_momentum.cfg}"       # dedicated config (fixed EIC bkg rate)
 ANALYSIS_CFG="${ANALYSIS_CFG:-analysis_flags_MP_EIC_Vlad.cfg}"    # analysis config
 SAVE="${SAVE:-analysis_results_momScan}"                          # analysis save name
-THRESHOLD=100                                 # analysis threshold in e-
+THRESHOLD=200                                 # analysis threshold in e-
 WINDOW_NS=36                                  # coincidence time window in ns
 CSV="${MOMENTUM_CSV:-$SCRIPT_DIR/configs/momentum_scan.csv}"
 RES_DIR="${RES_DIR:-Results_momScan}"         # final results dir: CSVs + per-run trees/raw
