@@ -53,13 +53,14 @@ const char*  OUT_DIR   = "Plots_pi1GeV_TR";
 const char*  CSV_PATH  = "configs/bkg_rate.csv";
 
 // timing histogram range [ns] and binning (0.1 ns/bin)
-const double T_MIN = 0.0, T_MAX = 100.0;
-const int    NBINS = 1000;
+const double T_MIN = 0.0, T_MAX = 600.0;
+const int    NBINS = 6000;
 
-// Explicit Gaussian fit window [ns]. Set both >= 0 to force a fixed window,
-// otherwise the fit window is chosen automatically as mean +/- 3*RMS.
-const double FIT_MIN = -1.0;
-const double FIT_MAX = -1.0;
+// Gaussian core fit window [ns]. Fixed on purpose: the signal peak is stable
+// around ~31.5 ns and a fixed window is much more robust against background
+// tails than an automatically widened window.
+const double FIT_MIN = 28.0;
+const double FIT_MAX = 35.0;
 // ================================================================
 
 void RawTimingResolution_plane0(int run = 0,
@@ -121,7 +122,7 @@ void RawTimingResolution_plane0(int run = 0,
         std::cerr << "Cannot open " << summaryPath << std::endl;
         return;
     }
-    summary << "run,N,mean,RMS,sigma,sigmaErr,chi2,ndf" << std::endl;
+    summary << "run,N,mean_core,sigma_core,sigmaErr,RMS_total,tailFrac,chi2,ndf" << std::endl;
 
     // ---- loop over runs -----------------------------------------------------
     for (int runNum : runs)
@@ -156,7 +157,7 @@ void RawTimingResolution_plane0(int run = 0,
         t->SetBranchAddress("rawCorrTiming", &rawCorrTiming);
 
         TH1D* h = new TH1D(Form("hRawT_%d", runNum),
-                           Form("S0 raw corrected timing, run %d;rawCorrTiming [ns];entries", runNum),
+                           Form("S1 raw corrected timing, run %d;rawCorrTiming [ns];entries", runNum),
                            NBINS, T_MIN, T_MAX);
 
         Long64_t n = t->GetEntries();
@@ -182,18 +183,35 @@ void RawTimingResolution_plane0(int run = 0,
             continue;
         }
 
-        double mean    = h->GetMean();
-        double rms     = h->GetRMS();
+        double meanFull = h->GetMean();
+        double rmsFull  = h->GetRMS();
 
         double fitLo = FIT_MIN;
         double fitHi = FIT_MAX;
         if (fitLo < 0 || fitHi <= fitLo)
         {
-            fitLo = mean - 3.0 * rms;
-            fitHi = mean + 3.0 * rms;
+            fitLo = meanFull - 3.0 * rmsFull;
+            fitHi = meanFull + 3.0 * rmsFull;
             if (fitLo < T_MIN) fitLo = T_MIN;
             if (fitHi > T_MAX) fitHi = T_MAX;
         }
+
+        // Core RMS computed only inside the fixed fit window.
+        // h->GetRMS() over the full range is dominated by background tails
+        // and is not a reliable timing-resolution estimator.
+        int binLo = h->FindBin(fitLo);
+        int binHi = h->FindBin(fitHi);
+        double sumw = 0., sumx = 0., sumx2 = 0.;
+        for (int b = binLo; b <= binHi; ++b)
+        {
+            double c = h->GetBinContent(b);
+            double x = h->GetBinCenter(b);
+            sumw  += c;
+            sumx  += c * x;
+            sumx2 += c * x * x;
+        }
+        double mean = (sumw > 0) ? sumx / sumw : 0.;
+        double rms  = (sumw > 1) ? TMath::Sqrt(TMath::Abs(sumx2 / sumw - mean * mean)) : 0.;
 
         double sigma = 0., sigmaErr = 0., amp = 0., mu = 0., muErr = 0.;
         double chi2 = 0.;
@@ -211,13 +229,29 @@ void RawTimingResolution_plane0(int run = 0,
         chi2     = g->GetChisquare();
         ndf      = g->GetNDF();
 
-        std::cout << "  mean     = " << mu << " +/- " << muErr << " ns" << std::endl;
-        std::cout << "  RMS      = " << rms << " ns" << std::endl;
-        std::cout << "  sigma    = " << sigma << " +/- " << sigmaErr << " ns" << std::endl;
+        // Degradation-sensitive observables.
+        // sigma(core) is by construction insensitive to background tails.
+        // RMS(total) and the >3-sigma tail fraction capture the degradation.
+        double peak = h->GetBinCenter(h->GetMaximumBin());
+        double total = h->Integral();
+        double tailFrac = 0.;
+        if (total > 0 && sigma > 0)
+        {
+            double lo = peak - 3.0 * sigma;
+            double hi = peak + 3.0 * sigma;
+            int bLo = h->FindBin(lo);
+            int bHi = h->FindBin(hi);
+            tailFrac = 1.0 - h->Integral(bLo, bHi) / total;
+        }
+
+        std::cout << "  mean(core)  = " << mu << " +/- " << muErr << " ns" << std::endl;
+        std::cout << "  sigma(core) = " << sigma << " +/- " << sigmaErr << " ns" << std::endl;
+        std::cout << "  RMS(total)  = " << rmsFull << " ns" << std::endl;
+        std::cout << "  tailFrac(3sigma) = " << tailFrac << std::endl;
         std::cout << "  chi2/ndf = " << chi2 << "/" << ndf
                   << " = " << (ndf > 0 ? chi2 / ndf : 0.0) << std::endl;
 
-        TCanvas* c = new TCanvas(Form("cRawT_%d", runNum), "S0 raw timing", 900, 700);
+        TCanvas* c = new TCanvas(Form("cRawT_%d", runNum), "S1 raw timing", 900, 700);
         h->Draw("E1");
 
         if (sigma > 0.)
@@ -233,10 +267,11 @@ void RawTimingResolution_plane0(int run = 0,
         l.SetNDC();
         l.SetTextSize(0.045);
         l.SetTextFont(42);
-        l.DrawLatex(0.58, 0.82, Form("#sigma = %.3f #pm %.3f ns", sigma, sigmaErr));
-        l.DrawLatex(0.58, 0.74, Form("RMS = %.2f ns", rms));
-        l.DrawLatex(0.58, 0.66, Form("mean = %.2f ns", mu));
-        l.DrawLatex(0.58, 0.58, Form("#chi^{2}/ndf = %.2f / %d", chi2, ndf));
+        l.DrawLatex(0.58, 0.90, Form("N = %lld", entries));
+        l.DrawLatex(0.58, 0.82, Form("#sigma_{core} = %.3f #pm %.3f ns", sigma, sigmaErr));
+        l.DrawLatex(0.58, 0.74, Form("RMS_{total} = %.2f ns", rmsFull));
+        l.DrawLatex(0.58, 0.66, Form("tail (>3#sigma) = %.2f%%", 100.0 * tailFrac));
+        l.DrawLatex(0.58, 0.58, Form("mean = %.2f ns", mu));
 
         c->Update();
         c->SaveAs(Form("%s/RawTimingResolution_plane0_run%04d.png", outDir, runNum));
@@ -244,8 +279,9 @@ void RawTimingResolution_plane0(int run = 0,
         std::cout << "Saved " << outDir << "/RawTimingResolution_plane0_run"
                   << Form("%04d", runNum) << ".png|pdf" << std::endl;
 
-        summary << runNum << "," << entries << "," << mu << "," << rms << ","
-                << sigma << "," << sigmaErr << "," << chi2 << "," << ndf << std::endl;
+        summary << runNum << "," << entries << "," << mu << "," << sigma << ","
+                << sigmaErr << "," << rmsFull << "," << tailFrac << ","
+                << chi2 << "," << ndf << std::endl;
 
         delete c;
         delete g;
