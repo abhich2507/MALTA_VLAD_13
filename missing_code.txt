@@ -1,0 +1,1225 @@
+
+========== src/PrimaryGenerator.cc ==========
+#include "PrimaryGenerator.h"
+#include "G4RunManager.hh"
+// Define particle types
+#include "G4ParticleDefinition.hh"
+// Particle Gun shoots particles
+#include "G4ParticleGun.hh"
+#include "G4ParticleTable.hh"
+#include "G4SystemOfUnits.hh"
+#include "G4IonTable.hh"
+#include "G4RadioactiveDecay.hh"
+#include "Config.h"
+#include "GenUtil.h"
+#include "G4AnalysisManager.hh"
+#include "CLHEP/Random/RandPoisson.h"
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <sstream>
+
+//Constructor
+PrimaryGenerator::PrimaryGenerator(const SimFlags* flags) : m_flag(flags), m_particleGun(new G4ParticleGun(1)), m_eventCounter(0)
+{
+    m_particleGun = new G4ParticleGun(1); // 1 particle per event
+    // Set the primary particle momentum (mode 1) or kinetic energy (mode 2).
+    if(!m_flag->particleMomentum.empty())
+    {
+        // pure momentum mode: momentum magnitude in GeV/c, along +Z
+        G4double pMag = std::stod(m_flag->particleMomentum) * GeV;
+        m_particleGun->SetParticleMomentum(G4ThreeVector(0., 0., pMag));
+    }
+    else if(!m_flag->particleEnergy.empty() && m_flag->particleEnergy != "log")
+    {
+        // Accept any numeric string: integer, decimal, sign, scientific notation
+        G4float particleEnergy{};
+        try
+        {
+            particleEnergy = std::stod(m_flag->particleEnergy) * GeV;
+        }
+        catch (...)
+        {
+            throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                       "particleEnergy '" + m_flag->particleEnergy + "' is not a valid number and no energy distribution with this name is implemented.");
+        }
+        m_particleGun->SetParticleEnergy(particleEnergy);  
+        //m_particleGun->SetParticleMomentum(particleEnergy * GeV); // Difference in eff is 0.2% if momentum is set instead of energy.
+         
+
+    }
+    else if(m_flag->particleEnergy == "log")
+    {
+        // A logarithmic energy distribution is not implemented. Previously this
+        // branch crashed on std::stod("log"); fail cleanly instead.
+        throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                   "The 'log' energy distribution is not yet implemented.");
+    }
+    else
+    {
+        throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure", "Non-constant energy disrtibution selected but none is yet implemented.");                  
+    }
+    G4String particleType{};
+    if (m_flag->particleType == "pionMix")
+    {
+        particleType = (G4UniformRand() < 0.5) ? "pi+" : "pi-";
+    }
+    else particleType = m_flag->particleType;
+    
+    G4ParticleTable *particleTable = G4ParticleTable::GetParticleTable();
+    G4ParticleDefinition *particle = particleTable->FindParticle(particleType);
+
+    if (!particle)
+    {
+        throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure", "Given particle type does not match any predefined GEANT4 value.");
+    }
+
+    m_particleGun->SetParticleDefinition(particle);
+
+    itkParticlePop = ImportITK(m_flag->itkInput, m_flag->itkLayer, m_flag->itkZ);
+    if (m_flag->largeScaleFlag == "EIC_FMT")
+    {
+        m_modules = LoadModules(m_flag->geoFile);
+        m_planePositions = GenUtil::GetPlanePositions(m_modules);
+    }
+
+    // Background energy mode switch:
+    //   bkgenergyDistribution = none -> fixed bkgparticleEnergy (default, all legacy cfgs)
+    //   bkgenergyDistribution = CB   -> sample |p| from the Crystal Ball fit
+    // When bkgMixTypes is non-empty, background particles are drawn from a
+    // hit-weighted mix of those types (one Crystal Ball per type in CB mode).
+    if (!m_flag->bkgMixTypes.empty())
+    {
+        const size_t nTypes = m_flag->bkgMixTypes.size();
+        if (m_flag->bkgMixWeights.size() != nTypes)
+        {
+            throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                       "bkgMixWeights must have exactly one entry per bkgMixTypes entry.");
+        }
+        if (m_flag->bkgenergyDistribution == "CB" && m_flag->bkgMixCB.size() != nTypes)
+        {
+            throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                       "bkgMixCB must have exactly one \"alpha,n,mean,sigma\" entry per bkgMixTypes entry.");
+        }
+        double wSum = 0.0;
+        for (double w : m_flag->bkgMixWeights)
+        {
+            if (w < 0.0)
+            {
+                throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                           "bkgMixWeights must be non-negative.");
+            }
+            wSum += w;
+        }
+        if (wSum <= 0.0)
+        {
+            throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                       "bkgMixWeights must have a positive sum.");
+        }
+        double cum = 0.0;
+        for (size_t i = 0; i < nTypes; ++i)
+        {
+            G4ParticleDefinition *mixParticle = particleTable->FindParticle(m_flag->bkgMixTypes[i]);
+            if (!mixParticle)
+            {
+                throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                           "Unknown background mix particle type '" + m_flag->bkgMixTypes[i] + "'.");
+            }
+            m_bkgMixParticles.push_back(mixParticle);
+            cum += m_flag->bkgMixWeights[i];
+            m_bkgMixCumulative.push_back(cum / wSum);
+        }
+        if (m_flag->bkgenergyDistribution == "CB")
+        {
+            for (size_t i = 0; i < nTypes; ++i)
+            {
+                double alpha = 0.0, n = 0.0, mean = 0.0, sigma = 0.0;
+                char c1 = 0, c2 = 0, c3 = 0;
+                std::stringstream ss(m_flag->bkgMixCB[i]);
+                bool ok = static_cast<bool>(ss >> alpha >> c1 >> n >> c2 >> mean >> c3 >> sigma);
+                if (!ok || c1 != ',' || c2 != ',' || c3 != ',' || alpha <= 0.0 || n <= 1.0 || sigma <= 0.0)
+                {
+                    throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                               "bkgMixCB entry for '" + m_flag->bkgMixTypes[i] +
+                               "' must be \"alpha,n,mean,sigma\" with alpha>0, n>1, sigma>0.");
+                }
+                m_bkgMixCDFs.push_back(BuildCBCDF(alpha, n, mean, sigma));
+            }
+            m_hasBkgMomentum = true;
+        }
+    }
+    else if (m_flag->bkgenergyDistribution == "CB")
+    {
+        if (m_flag->bkgMomentumCB.empty())
+        {
+            throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                       "bkgenergyDistribution = CB requires bkgMomentumCB = \"alpha,n,mean,sigma\".");
+        }
+        double alpha = 0.0, n = 0.0, mean = 0.0, sigma = 0.0;
+        char c1 = 0, c2 = 0, c3 = 0;
+        std::stringstream ss(m_flag->bkgMomentumCB);
+        bool ok = static_cast<bool>(ss >> alpha >> c1 >> n >> c2 >> mean >> c3 >> sigma);
+        if (!ok || c1 != ',' || c2 != ',' || c3 != ',' || alpha <= 0.0 || n <= 1.0 || sigma <= 0.0)
+        {
+            throwError("PrimaryGenerator::PrimaryGenerator", "Sampling Failure",
+                       "bkgMomentumCB must be \"alpha,n,mean,sigma\" with alpha>0, n>1, sigma>0: got '" + m_flag->bkgMomentumCB + "'.");
+        }
+        m_cbCDF = BuildCBCDF(alpha, n, mean, sigma);
+        m_hasBkgMomentum = !m_cbCDF.empty();
+    }
+
+
+}
+// Destructor
+PrimaryGenerator::~PrimaryGenerator()
+{
+    delete m_particleGun;
+}
+
+PrimaryGenerator::CDF PrimaryGenerator::BuildCBCDF(double alpha, double n, double mean, double sigma) const
+{
+    const int npts = 20000;
+    const double pmin = std::max(0.0, mean - 10.0 * sigma);
+    const double pmax = mean + 200.0 * sigma;
+
+    const double A = std::pow(n / alpha, n) * std::exp(-0.5 * alpha * alpha);
+    const double B = n / alpha - alpha;
+
+    auto density = [&](double x) {
+        double t = (x - mean) / sigma;
+        return (t <= alpha) ? std::exp(-0.5 * t * t) : A * std::pow(B + t, -n);
+    };
+
+    CDF cdf;
+    cdf.reserve(npts);
+    const double dx = (pmax - pmin) / (npts - 1);
+    double cum = 0.0;
+    double fPrev = density(pmin);
+    cdf.emplace_back(pmin, 0.0);
+    for (int i = 1; i < npts; ++i)
+    {
+        double x = pmin + i * dx;
+        double f = density(x);
+        cum += 0.5 * (fPrev + f) * dx;
+        cdf.emplace_back(x, cum);
+        fPrev = f;
+    }
+    if (cum <= 0.0)
+    {
+        throwError("PrimaryGenerator::BuildCBCDF", "Sampling Failure",
+                   "Crystal Ball CDF integrates to zero.");
+    }
+    for (auto& [x, c] : cdf) c /= cum;
+    return cdf;
+}
+
+double PrimaryGenerator::SampleCB(const CDF& cdf) const
+{
+    double u = G4UniformRand();                       // thread-local CLHEP engine
+    auto it = std::lower_bound(cdf.begin(), cdf.end(), u,
+        [](const std::pair<double,double>& e, double v){ return e.second < v; });
+    if (it == cdf.begin()) return cdf.front().first;
+    if (it == cdf.end())   return cdf.back().first;
+    auto prev = it - 1;
+    double x0 = prev->first, c0 = prev->second;
+    double x1 = it->first,  c1 = it->second;
+    double frac = (c1 > c0) ? (u - c0) / (c1 - c0) : 0.0;
+    return x0 + frac * (x1 - x0);
+}
+
+int PrimaryGenerator::SampleMixIndex() const
+{
+    const double u = G4UniformRand();
+    for (size_t i = 0; i < m_bkgMixCumulative.size(); ++i)
+    {
+        if (u < m_bkgMixCumulative[i]) return static_cast<int>(i);
+    }
+    return static_cast<int>(m_bkgMixCumulative.size()) - 1;
+}
+
+
+// circular beam modeling
+G4ThreeVector PrimaryGenerator::GetRandomPointOnCircle(G4float radius, const G4ThreeVector center)
+{
+    G4float r = std::sqrt(G4UniformRand()) * radius;
+
+    // Uniform angle
+    G4float phi = 2 * CLHEP::pi * G4UniformRand();
+    // Coordinates in XY plane
+    G4float x = r * std::cos(phi);
+    G4float y = r * std::sin(phi);
+    G4float z = 0.0;
+
+    return center + G4ThreeVector(x, y, z);
+}
+
+G4ThreeVector PrimaryGenerator::GetRandomPointOnRectangle(G4float height, G4float thickness, const G4ThreeVector center)
+{
+    G4float halfHeight = height / 2.0;
+    G4float halfThickness = thickness / 2.0;
+
+    G4float y = center.y() + (2.0 * G4UniformRand() - 1.0) * halfThickness;
+    G4float x = center.x() + (2.0 * G4UniformRand() - 1.0) * halfHeight;
+    G4float z = center.z();
+
+    return G4ThreeVector(x, y, z);
+}
+
+G4ThreeVector PrimaryGenerator::GetRandomPointInBox(G4float xMin, G4float xMax, 
+                                                    G4float yMin, G4float yMax, 
+                                                    G4float zMin, G4float zMax)
+{
+    G4float x = xMin + (xMax - xMin) * G4UniformRand();
+    G4float y = yMin + (yMax - yMin) * G4UniformRand();
+    G4float z = zMin + (zMax - zMin) * G4UniformRand();
+
+    return G4ThreeVector(x, y, z);
+}
+
+G4float PrimaryGenerator::GetRandomPointInLine( G4float xMin, G4float xMax)
+{
+    return xMin + (xMax - xMin) * G4UniformRand();
+}
+
+G4double PrimaryGenerator::ImportITK(G4String filename, int layer, double z)
+{
+
+    std::ifstream file("../ITK_Input/" + filename + ".csv");
+    //std::cout << "../ITK_Input/" + filename << std::endl;
+    G4double output;
+
+    if (!file) 
+    {
+        throw std::runtime_error("Cannot open ITK Input file!!!!!");
+    }
+
+    std::string line;
+
+    // skip header
+    std::getline(file, line);
+
+    while (std::getline(file, line))
+    {
+        if (line.empty()) continue;
+        std::stringstream ss(line);
+        std::string value;
+        G4double x,y;
+        G4int itkLayer;
+
+        // read comma-separated values
+        std::getline(ss, value, ','); x           = std::stod(value);
+        std::getline(ss, value, ','); y           = std::stod(value);
+        std::getline(ss, value, ','); itkLayer    = std::stoi(value);
+        if (itkLayer == layer && x >= z)
+        {
+            output = y;
+            break;
+        }
+    }
+
+    return output;
+}
+
+
+void PrimaryGenerator::GeneratePrimaries(G4Event *oneEvent)
+{
+    if(m_flag->verbosePG) std::cout << "This event contains " << m_flag->particleCount << " particles with:" << std::endl;
+    int particleNum{};
+    if(m_flag->itkEnable == true)
+    {
+        // itkParticlePop [part/ mm^2] * PileUp Scaling * Sensor Area [cm^2]. Is not yet scaled for multichip.
+        particleNum = CLHEP::RandPoisson::shoot(itkParticlePop * m_flag->pileUpScale * m_flag->detectorSizeX * m_flag->detectorSizeY * 100);
+        //std::cout << "itkPop: " << itkParticlePop <<  "; Mean: " << itkParticlePop * m_flag->detectorSizeX * m_flag->detectorSizeY * 100 << "; Poisson sample: " << particleNum << std::endl;
+    }
+    else if (m_flag->largeScaleFlag == "EIC_FMT" && m_flag->bkgRateMean >= 0.0)
+    {
+        // Realistic EIC hit rate: 1 signal + Poisson-distributed background.
+        // bkgRateMean is the TOTAL background mean per event, set in the cfg.
+        G4int nBkg = CLHEP::RandPoisson::shoot(m_flag->bkgRateMean);
+        particleNum = 1 + nBkg;
+    }
+    else
+    {
+        particleNum = m_flag->particleCount;
+    }
+    // Signal particle is a random particle among the total particles, not necessarily the first one
+    G4int signalIndex = static_cast<G4int>(G4UniformRand() * particleNum);
+    G4int trackID = 0;
+    G4int mcFlag = 0;
+    for(G4int ev = 0; ev < particleNum; ev++)
+    {
+        if(m_flag->largeScaleFlag == "EIC_FMT")
+        {
+            // Signal (ev == signalIndex) and background particles are taken from the config file.
+            // Energies in the config are given in GeV.
+            G4String particleType{};
+            G4double energyValue{};
+            G4int mixIdx = -1;
+            if (ev == signalIndex) 
+            {   mcFlag = 0;
+                particleType = m_flag->particleType;
+                if (m_flag->particleMomentum.empty())
+                    energyValue = std::stod(m_flag->particleEnergy) * GeV;
+            }
+            else
+            {   mcFlag = 1;
+                if (!m_bkgMixParticles.empty())
+                {
+                    mixIdx = SampleMixIndex();
+                    particleType = m_bkgMixParticles[mixIdx]->GetParticleName();
+                }
+                else
+                {
+                    particleType = m_flag->bkgparticleType;
+                }
+                energyValue = std::stod(m_flag->bkgparticleEnergy) * GeV;
+            }
+            trackID++; 
+            G4ParticleTable *particleTable = G4ParticleTable::GetParticleTable();
+            G4ParticleDefinition *particle = particleTable->FindParticle(particleType);
+            if (!particle)
+            {
+                throwError("PrimaryGenerator::GeneratePrimaries", "Sampling Failure", "Given particle type does not match any predefined GEANT4 value.");
+            }
+            m_particleGun->SetParticleDefinition(particle);
+
+            if (mcFlag == 1 && m_hasBkgMomentum)
+            {
+                double p = (mixIdx >= 0) ? SampleCB(m_bkgMixCDFs[mixIdx]) : SampleCB(m_cbCDF); // |p| in GeV/c
+                double mass = particle->GetPDGMass() / GeV;            // 0.000511 for e-
+                energyValue = (std::sqrt(p*p + mass*mass) - mass) * GeV; // kinetic E (MeV)
+                G4AnalysisManager::Instance()->FillH1(0, p);           // verify sampled |p| (GeV/c)
+            }
+            if (mcFlag == 0 && !m_flag->particleMomentum.empty())
+            {
+                // pure momentum mode: momentum magnitude in GeV/c, along +Z
+                G4double pMag = std::stod(m_flag->particleMomentum) * GeV;
+                m_particleGun->SetParticleMomentum(G4ThreeVector(0., 0., pMag));
+            }
+            else
+            {
+                m_particleGun->SetParticleEnergy(energyValue);
+            }
+        }
+
+        G4AnalysisManager *analysisManager = G4AnalysisManager::Instance();
+        // Particle Direction (momentum) — configured direction (used for the signal)
+        G4ThreeVector mom(m_flag->particleMomentumX,
+                          m_flag->particleMomentumY,
+                          m_flag->particleMomentumZ);
+
+        float beamWidth = m_flag->sourceRadius *mm;
+        float beamWidthX = m_flag->sourceRadiusX *mm;
+        float beamWidthY = m_flag->sourceRadiusY *mm;
+        G4float x = m_flag->beamXOffset *cm;
+        G4float y = m_flag->beamYOffset *cm;
+        G4float z = m_flag->beamZOffset *cm;
+        G4ThreeVector pos;
+        // Particle circular beam simulation
+        if (m_flag->largeScaleFlag == "EIC_FMT" && mcFlag == 1)
+        {
+            pos = GetRandomPointInBox(m_flag->bkgXMin *cm, m_flag->bkgXMax *cm, 
+                                      m_flag->bkgYMin *cm, m_flag->bkgYMax *cm, 
+                                      m_flag->bkgZMin *cm, m_flag->bkgZMax *cm);
+        }
+        
+        else if(m_flag->beamGeometry == "pencil")
+        {
+            pos = G4ThreeVector(x, y, z);
+        }
+        else if (m_flag->beamGeometry == "gaussian")
+        {
+            G4float sigma_X = m_flag->gausSmearingX *cm;
+            G4float sigma_Y = m_flag->gausSmearingY *cm;
+            G4float sigma_Z = m_flag->gausSmearingZ *cm;
+            G4float xGauss = G4RandGauss::shoot(x, sigma_X);
+            G4float yGauss = G4RandGauss::shoot(y, sigma_Y);
+            G4float zGauss = G4RandGauss::shoot(z, sigma_Z); // z used here.
+            pos = G4ThreeVector(xGauss, yGauss, zGauss);
+        }
+        else if(m_flag->beamGeometry == "circle")
+        {
+            pos = GetRandomPointOnCircle(0.5 *beamWidth, G4ThreeVector(x, y, z));
+        }
+        else if(m_flag->beamGeometry == "rectangle")
+        {  
+           pos = GetRandomPointOnRectangle(beamWidthX, beamWidthY, G4ThreeVector(x, y, z));
+        }
+        else if (m_flag->beamGeometry == "granularBeam")
+        {
+            pos = G4ThreeVector(x + ev * 72.8 *um, y, z);
+        }
+        else if (m_flag->beamGeometry == "DColScanX")
+        {
+            // Currently the defualt is to scan the second double column for fixed y and z
+            pos = G4ThreeVector(GetRandomPointInLine(4.07302 *cm, 4.07302 *cm + 600*um), y, z);
+        }
+        else if (m_flag->beamGeometry == "DColScanY")
+        {
+            // Currently the defualt is to scan the second double column for fixed y and z
+            pos = G4ThreeVector(x, GetRandomPointInLine(4.27302 *cm, 4.27302 *cm + 36.4*um), z);
+        }
+        else
+        {
+            throwError("PhMattPrimaryGenerator::GeneratePrimaries", "Sampling Failure", "Requested beam geometry not found.");
+        }
+
+        m_particleGun->SetParticlePosition(pos);
+
+        // Background (mcFlag == 1): aim so the particle lands on a sensor plane.
+        // Region 1 -> plane-0, region 3 -> plane-1, region 2 -> 50/50.
+        G4ThreeVector finalDir = mom;
+        if (m_flag->largeScaleFlag == "EIC_FMT" && mcFlag == 1)
+        {
+            finalDir = GenUtil::BackgroundDirection(
+                G4ThreeVector(pos.x() / cm, pos.y() / cm, pos.z() / cm),
+                m_modules, m_planePositions,
+                m_flag->detectorSizeX, m_flag->detectorSizeY);
+        }
+        m_particleGun->SetParticleMomentumDirection(finalDir);
+
+        G4int evtID = oneEvent->GetEventID();
+        
+        float offSet{};
+        if(m_flag->largeScaleFlag == "EIC_FMT") offSet =  G4UniformRand() * 2000.0*ns;
+        else offSet =  m_flag->intraSpillOffset;
+
+        G4double particleTime = evtID * m_flag->beamVeto *ns + offSet *ns;
+        m_particleGun->SetParticleTime(particleTime); // This is the only thread safe way to do this. Multithreading messes up life as always
+
+        // Save Vertex Info
+        analysisManager->FillNtupleIColumn(1, 0, evtID);
+        analysisManager->FillNtupleFColumn(1, 1, pos[0]);
+        analysisManager->FillNtupleFColumn(1, 2, pos[1]);
+        analysisManager->FillNtupleFColumn(1, 3, pos[2]);
+        analysisManager->FillNtupleDColumn(1, 4, particleTime);
+        analysisManager->FillNtupleIColumn(1, 5, trackID);
+        analysisManager->FillNtupleIColumn(1, 6, mcFlag);
+
+        // Momentum truth information: full momentum vector (GeV) from the
+        // configured direction (px,py,pz) and the gun's kinetic energy.
+        G4double ekin = m_particleGun->GetParticleEnergy();                 // MeV
+        G4double mass = m_particleGun->GetParticleDefinition()->GetPDGMass(); // MeV
+        G4double eTot = ekin + mass;
+        G4double pMag = std::sqrt(eTot * eTot - mass * mass);               // MeV/c
+        G4double momNorm = finalDir.mag();
+        if (momNorm <= 0.0) momNorm = 1.0;
+        analysisManager->FillNtupleFColumn(1, 7,  pMag * finalDir.x() / momNorm / GeV);
+        analysisManager->FillNtupleFColumn(1, 8,  pMag * finalDir.y() / momNorm / GeV);
+        analysisManager->FillNtupleFColumn(1, 9,  pMag * finalDir.z() / momNorm / GeV);
+        analysisManager->FillNtupleFColumn(1, 10, pMag / GeV);
+        analysisManager->FillNtupleFColumn(1, 11, ekin / GeV);
+        analysisManager->AddNtupleRow(1); 
+
+        // Create Vertex
+        m_particleGun->GeneratePrimaryVertex(oneEvent);
+        m_eventCounter++;
+
+        if(m_flag->verbosePG) std::cout << " - " <<"Type: " << m_flag->particleType << "; X: " << pos[0] << "; Y: " << pos[1] << "; Z: " << pos[2] 
+                              << "; pX: " << finalDir.x() << "; pY: " << finalDir.y() << "; pZ: " << finalDir.z() << "; Energy: " << m_flag->particleEnergy;
+                              
+    }
+
+}
+========== src/SensitiveDetector.cc ==========
+#include "SensitiveDetector.h"
+#include "G4RunManager.hh"
+#include "G4AnalysisManager.hh"
+#include "G4SystemOfUnits.hh"
+#include "G4UnitsTable.hh"
+#include "G4OpticalPhoton.hh"
+#include "DetectorConstruction.h"
+#include "EventAction.h"
+#include "G4Poisson.hh"
+#include "Config.h"
+// Thread Safety
+#include <mutex>
+#include "CLHEP/Random/RandFlat.h"
+#include <cmath>
+
+SensitiveDetector::SensitiveDetector(const G4String& name, const SimFlags* flags): G4VSensitiveDetector(name), m_flag(flags)
+{
+    m_totalEnergyDeposited = 0.;
+    if(m_flag->runMode == "local") 
+    {
+        m_outputPath = m_flag->outputPathLocal;
+    }
+    else
+    {
+        m_outputPath = m_flag->outputPathNAF;
+    }
+}
+
+SensitiveDetector::~SensitiveDetector()
+{
+    if (m_hitDataFile.is_open()) {
+        m_hitDataFile.close();
+    }
+}
+
+void SensitiveDetector::Initialize(G4HCofThisEvent *)
+{
+    m_totalEnergyDeposited = 0.;
+}
+
+void SensitiveDetector::EndOfEvent(G4HCofThisEvent *)
+{
+
+}
+
+G4bool SensitiveDetector::ProcessHits(G4Step *aStep, G4TouchableHistory *)
+{
+
+    G4int eventID = G4RunManager::GetRunManager()->GetCurrentEvent()->GetEventID();
+
+    G4AnalysisManager *analysisManager = G4AnalysisManager::Instance();
+    // Implementation of all analysis info to be stored in nTuple
+    // PreStep point includes all info of the first interaction within one step. Post step includes the last interaction of that particle.
+    G4StepPoint *preStepPoint = aStep->GetPreStepPoint();
+    G4float energy = aStep->GetTotalEnergyDeposit();
+    G4int trackID = aStep->GetTrack()->GetTrackID();
+    G4double fglobalTime = preStepPoint->GetGlobalTime();
+    G4ThreeVector posVertex = aStep->GetTrack()->GetVertexPosition();
+    // Position is currently defined as the preStepPoint position. 
+    G4ThreeVector posPixel = preStepPoint->GetPosition();
+    const float pixelSize = m_flag->pixelSize *mm;
+    const float detX = m_flag->detectorSizeX *cm;
+    const float detY = m_flag->detectorSizeY *cm;
+    const float detXOffset = m_flag->detectorXOffset *cm;
+    const float detYOffset = m_flag->detectorYOffset *cm;
+
+    const std::array<std::array<std::array<int, 2>, 4>, 4> deltaTable = 
+    {{
+        // flag = 0b00
+        {{{-1, -1}, {-1, 0}, {0, -1}, {0, 0}}},
+        // flag = 0b01
+        {{{ 0, -1}, {0, 0}, { 1, -1}, {1, 0}}},
+        // flag = 0b10
+        {{{-1,  0}, {-1, 1}, {0,  0}, {0, 1}}},
+        // flag = 0b11
+        {{{ 0,  0}, {0,  1}, { 1, 0}, {1, 1}}}  // 0, -1 -> 1, 0 
+    }};
+
+    G4String planeName = preStepPoint->GetTouchableHandle()->GetVolume()->GetName();
+    int planeID, moduleID;
+    float xoff, yoff, zoff;
+    G4double localX{};
+    G4double localY{};
+    if(m_flag->preDefinedGeometryFlag == "MALTA")
+    {
+        if(planeName == "physSensor") 
+        {
+            planeID = 0;
+        }
+        else if(planeName == "physPlane1") 
+        {
+            planeID = 1;
+        }
+        else if(planeName == "physPlane2") 
+        {
+            planeID = 2;
+        }
+        else if(planeName == "physPlane3") 
+        {
+            planeID = 3;
+        }
+        else if(planeName == "physPlane4") 
+        {
+            planeID = 4;
+        }
+        else if(planeName == "physPlane5") 
+        {
+            planeID = 5;
+        }
+        else if(planeName == "physPlane6") 
+        {
+            planeID = 6;
+        }
+        else
+        {
+            G4cout << "Error: Unknown plane name " << planeName << G4endl;
+            planeID = -1;
+        }
+        
+        localX = posPixel.x() - detXOffset + detX / 2;
+        localY = posPixel.y() - detYOffset + detY / 2;
+    }
+    else if (m_flag->preDefinedGeometryFlag == "MULTIMALTA")
+    {
+        std::sscanf(planeName.c_str(), "plane_%6d_module_%2d_x_%f_y_%f_z_%f", &planeID, &moduleID, &xoff, &yoff, &zoff);
+        localX = posPixel.x() - xoff *10 + detX / 2;
+        localY = posPixel.y() - yoff *10 + detY / 2;
+        //std::cout << "planeID: " << planeID << "; moduleID: " << moduleID << std::endl;
+    }
+    
+
+    // obtain local coordinates and shift origin to bottom left corner of Pixel(0,0)
+    
+    // get modulus for InPixel location. 
+    // This obtains the inpixel-position starting from (0,0) at low X and Y coordinates. It does not depend on the global position of the detector.
+
+    //G4ThreeVector InPixPos = G4ThreeVector(std::fmod(posPixel[0],pixelSize), std::fmod(posPixel[1],pixelSize), posPixel[2]);
+    // REVERT BACK
+    G4ThreeVector InPixPos = G4ThreeVector(std::fmod(localX,pixelSize), std::fmod(localY,pixelSize), posPixel[2]); // result in mm 
+
+    auto [effAn, quadrantFlag] = getEfficiencyAnalytical(InPixPos);
+
+    int pixX = static_cast<int>(localX / pixelSize);
+    int pixY = static_cast<int>(localY / pixelSize);
+
+    //std::cout << "planeName: " << planeName << "; planeID: " << planeID << "; x: " << pixX << "; y: " << pixY << std::endl;
+    // Handle edge cases: The filtering of out of bound pixels is graciously done in the DigitalProcessing via threshold mapping, 
+    // This block however, also correctly endowes charge sharing to the correct side of the pixel edge.
+    
+    if(pixX == 0 && ((quadrantFlag & 0x1) == 0 ))
+    {
+        //effAn[1]+=effAn[0];
+        effAn[0] = 0;
+        //effAn[3]+=effAn[2];
+        effAn[1] = 0;
+    }
+
+    if(pixX == m_flag->nPixX - 1 && (quadrantFlag & 0x1) )
+    {
+        //effAn[0]+=effAn[1];
+        effAn[2] = 0;
+        //effAn[2]+=effAn[3];
+        effAn[3] = 0;
+    }
+
+    if(pixY == 0 && ( (quadrantFlag & (1 << 1)) == 0) )
+    {
+        //effAn[2]+=effAn[0];
+        effAn[0] = 0;
+        //effAn[3]+=effAn[1];
+        effAn[2] = 0;
+    }
+
+    if(pixY == m_flag->nPixY - 1 && (quadrantFlag & (1 << 1)) )
+    {
+        //effAn[0]+=effAn[2];
+        effAn[1] = 0;
+        //effAn[1]+=effAn[3];
+        effAn[3] = 0;
+    }
+    
+    
+    if (pixX < 0 || pixX >= m_flag->nPixX || pixY < 0 || pixY >= m_flag->nPixY)
+        return false;
+
+
+    std::array<std::array<int, 2>, 4> pixelCluster;
+    for (std::array<std::array<int, 2>, 4>::size_type i = 0; i < 4; ++i) 
+    {
+        pixelCluster[i] = {pixX, pixY};
+    }
+    const auto& deltas = deltaTable[quadrantFlag];
+    
+    for(std::array<std::array<int, 2>, 4>::size_type i = 0; i<4; i++)
+    {
+        pixelCluster[i][0] +=deltas[i][0];
+        pixelCluster[i][1] +=deltas[i][1];
+    }
+
+    if (m_flag->verboseSD)
+    {
+        G4cout << "InPixPos: " << InPixPos[0]/um << ", " << InPixPos[1]/um << " --> En: " << energy << " of 4 pixels: " << effAn[0] << " " << effAn[1] << " " << effAn[2] << " " << effAn[3] << " " << G4endl;
+        G4cout << "Pix coordinate: " << pixX << ";" << pixY << G4endl;
+        G4cout << "Initial Pixel position: " << posPixel.x() << " ; "<< posPixel.y() << G4endl;
+        G4cout << "Cluster pixel positions: "<< G4endl << pixelCluster[0][0] << "," << pixelCluster[0][1] << " ; " << G4endl 
+                                            << pixelCluster[1][0] << "," << pixelCluster[1][1] << " ; " << G4endl 
+                                            << pixelCluster[2][0] << "," << pixelCluster[2][1] << " ; " << G4endl 
+                                            << pixelCluster[3][0] << "," << pixelCluster[3][1] << "  " << G4endl ;
+    }
+
+    const float epsilon = 3.66; // electron-hole pair creaton energy = (3.66 +- 0.03) eV
+    // Call event action eDep function for adding up energy and timing derivation
+    auto eventAction = static_cast<EventAction*>(G4EventManager::GetEventManager()->GetUserEventAction());
+    // Hardcoded disable all other planes
+    std::array<float,4> effAnCopy = effAn; // forces evaluation
+    for(std::array<std::array<int, 2>, 4>::size_type i = 0; i<4; i++)
+    {
+        eventAction->addEdep(eventID, effAnCopy[i] * energy *1000000/epsilon, fglobalTime *ns, planeID, moduleID, pixelCluster[i][0], pixelCluster[i][1]);
+    }
+    // fill the 4 efficiencies and timing into a tree. 
+    // Apply a minimal threshold here already of 50 e-? edep in MeV --> if (edep*10^6/epsilon > 50) // threshold in e- // edep in MeV
+    // take care if hit is at boundary of sensor (minimal or maximal pix number.)
+    // associate timing based on amplitude (from time walk):
+
+    // This line ensures that the compiler evaluates all effAn at the same time. If you dont do this float point fluctuations might appear
+    // This is most probably due to multithreading even though I cant prove it.
+    // Logic moved to EventAction.cc
+    /* 
+    for(std::array<std::array<int, 2>, 4>::size_type i = 0; i<4; i++)
+    {
+        analysisManager->FillNtupleIColumn(1, 0, eventID);
+        analysisManager->FillNtupleIColumn(1, 1, planeID);
+        analysisManager->FillNtupleIColumn(1, 2, pixelCluster[i][0]);
+        analysisManager->FillNtupleIColumn(1, 3, pixelCluster[i][1]);
+        // This branch will be modified. Before it as encoding the timewalk of each hit. Now it stores the hit time of a particle.
+        analysisManager->FillNtupleDColumn(1, 4, fglobalTime *ns);
+        analysisManager->FillNtupleDColumn(1, 5, effAnCopy[i] * energy *1000000/epsilon);
+        analysisManager->AddNtupleRow(1); 
+        iHit++;
+    }
+    */
+    return true;
+}
+
+
+// Error function-based 1D step
+// x is coordinate in range [0, pitch]. Hence, pixel is centered around pitch/2.
+// error-fct that parameterize edge of pixel are at x = 0 and x = pitch
+// sigma is gaussian standard deviation
+G4float smoothStep(G4float x, G4float pitch, G4float sigma) {
+    return 0.5 * (std::erf((x) / sigma) - std::erf((x - pitch) / sigma));
+}
+
+// Analytical model of smeared rectangular box (error-functions in X and Y )
+// obtain a scalar efficiency based on the XY positions within a pixel.
+// binsize in unit um
+// per definition the some of all 4 efficiencies = 1.0
+std::pair<std::array<float, 4>, uint8_t>  SensitiveDetector::getEfficiencyAnalytical(const G4ThreeVector& InPixPosition) const {
+
+    const float pitch = m_flag->pixelSize *1000; // convert from mm to um (default 36.4 um)
+    const float sigmaX = m_flag->CCModelSigmaX; // in um (default 4.3 um)
+    const float sigmaY = m_flag->CCModelSigmaY; // in um (default 4.3 um)
+
+    // contribution to 4 neighboring pixels
+    // 00 is bottom left    (low X,     low Y)
+    // 01 is bottom right   (low X,     large Y)
+    // 10 is top left       (large X,   low Y)
+    // 11 is top right      (large X,   large Y)
+
+    G4float xx = InPixPosition.x() / um; // in unit um with origin at bottom left corner (from 0 to 36.4)
+    G4float yy = InPixPosition.y() / um;
+
+    // center InPixPos around center
+    G4float eff_X0, eff_Y0, eff_X1, eff_Y1;
+    // method to output the quadrant position of the hit
+    uint8_t quadrantFlag = 0;
+
+    if(xx<pitch/2.) { // in "left" half of pixel
+        eff_X0 = smoothStep(xx + pitch, pitch, sigmaX); // nearest neighbor is left
+        eff_X1 = smoothStep(xx, pitch, sigmaX); // seed pixel is right
+    }
+    else {
+        quadrantFlag |= (1 << 0); // set bit 0
+        eff_X0 = smoothStep(xx, pitch, sigmaX); // seed pixel is left
+        eff_X1 = smoothStep(xx - pitch, pitch, sigmaX); // nearest neighbor is right
+    }
+
+    if(yy<pitch/2.) { // in "bottom" half of pixel
+        eff_Y0 = smoothStep(yy + pitch, pitch, sigmaY); // nearest neighbor is below
+        eff_Y1 = smoothStep(yy, pitch, sigmaY); // seed pixel is top
+    }
+    else {
+        quadrantFlag |= (1 << 1); // set bit 1
+        eff_Y0 = smoothStep(yy, pitch, sigmaY); // seed pixel is below
+        eff_Y1 = smoothStep(yy - pitch, pitch, sigmaY); // nearest neighbor is above
+    }
+    
+    G4float eff00, eff01, eff10, eff11; 
+    
+    eff00 = eff_X0 * eff_Y0; // bottom left
+    eff01 = eff_X0 * eff_Y1; // bottom right
+    eff10 = eff_X1 * eff_Y0; // top left
+    eff11 = eff_X1 * eff_Y1; // top right
+
+    return {{eff00, eff01, eff10, eff11}, quadrantFlag} ; // ordering not certain yet. 
+}
+========== src/EventAction.cc ==========
+#include "EventAction.h"
+#include "G4SDManager.hh"
+#include "SensitiveDetector.h"
+#include "globals.hh"
+#include "G4AutoLock.hh"
+#include "G4Event.hh"
+#include "G4Run.hh"
+#include "G4RunManager.hh"
+#include "G4AnalysisManager.hh"
+#include <chrono>
+#include <iostream>
+#include <iomanip>
+#include <sstream>
+#include <algorithm>
+
+// Thread safe event progress 
+namespace
+{
+    G4int g4EventCounter = 0;
+    G4Mutex g4CounterMutex = G4MUTEX_INITIALIZER;
+    std::chrono::time_point<std::chrono::steady_clock> g4StartTime;
+    bool gStartTimeInitialized = false;
+}
+
+void EventAction::BeginOfEventAction(const G4Event*)
+{
+    m_trackEdep.clear();
+}
+
+void EventAction::addEdep(G4int eventID, G4float energy, G4double timing, G4int planeID, G4int moduleID, G4int pixX, G4int pixY)
+{
+    auto key = std::make_tuple(planeID, pixX, pixY);
+    auto &entry = m_trackEdep[key];
+    G4float beforeEnergy = entry.edep;
+    entry.edep += energy;
+    if (beforeEnergy < 50 && entry.edep>=50) entry.time = timing;
+    entry.eventNum = eventID;
+    entry.planeNum = planeID;
+    entry.moduleNum = moduleID;
+    entry.X = pixX;
+    entry.Y = pixY;
+
+}
+
+void EventAction::EndOfEventAction(const G4Event*) 
+{
+    G4AnalysisManager *analysisManager = G4AnalysisManager::Instance();
+    // Loop over all tracks (includes all seondaries)
+    for (const auto& [key, entry]: m_trackEdep)
+    {
+        if(entry.edep >= 50)
+        {
+            analysisManager->FillNtupleIColumn(0, 0, entry.eventNum);
+            analysisManager->FillNtupleIColumn(0, 1, entry.planeNum);
+            analysisManager->FillNtupleIColumn(0, 2, entry.moduleNum);
+            analysisManager->FillNtupleIColumn(0, 3, entry.X);
+            analysisManager->FillNtupleIColumn(0, 4, entry.Y);
+            // This branch will be modified. Before it as encoding the timewalk of each hit. Now it stores the hit time of a particle.
+            analysisManager->FillNtupleDColumn(0, 5, entry.time);
+            analysisManager->FillNtupleFColumn(0, 6, entry.edep);
+            analysisManager->AddNtupleRow(0); 
+            //std::cout << "Saving entry: " << "eventID: " << entry.eventNum << "; X: " << pixelCluster[i][0] << "; Y:" << pixelCluster[i][1] << "; time: " << entry.time << "; energy: " << effAnCopy[i] * entry.edep <<  std::endl;
+        }
+        
+        
+    }
+
+
+
+    
+    // Implementation of a rudimentary progress bar. Added thread safety
+    G4AutoLock lock(&g4CounterMutex);
+    ++g4EventCounter;
+    // Initialize the timing only once in working thread space
+    if (!gStartTimeInitialized) 
+    {
+        g4StartTime = std::chrono::steady_clock::now();
+        gStartTimeInitialized = true;
+    }
+
+    // Current event
+    G4int eventID = g4EventCounter;
+    // Total # of events
+    G4int totalEvents = G4RunManager::GetRunManager()->GetCurrentRun()->GetNumberOfEventToBeProcessed();
+
+    // GUard against low number of events in vis.mac
+    int reportInterval = std::max(1, totalEvents / 100);
+    if (eventID % reportInterval == 0 || eventID == totalEvents) {
+        // Timing info
+        auto now = std::chrono::steady_clock::now();
+        std::chrono::seconds::rep elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - g4StartTime).count();
+        // Run percentage info
+        G4double percent = 100.0 * eventID / totalEvents;
+        int eta = 0;
+        if (percent > 0.0) 
+        {
+            double elapsedD = static_cast<double>(elapsed);
+            eta = static_cast<int>(elapsedD * (100 / percent));
+        }
+        // Timing format
+        auto formatTime = [](std::chrono::seconds::rep seconds) {
+            std::chrono::seconds::rep h = seconds / 3600;
+            std::chrono::seconds::rep m = (seconds % 3600) / 60;
+            std::chrono::seconds::rep s = seconds % 60;
+            std::ostringstream oss;
+            if (h > 0) oss << h << "h ";
+            if (m > 0 || h > 0) oss << m << "m ";
+            oss << s << "s";
+            return oss.str();
+        };
+
+        std::cout << "\rProgress: " << std::setw(6) << std::fixed << std::setprecision(1)
+                  << percent << "% completed" << ". Current event: " << eventID << ". Out of total events: " << totalEvents << ". Elapsed: " << formatTime(elapsed) << " | "
+                  << "ETA: " << formatTime(eta) << std::flush;
+
+        if (eventID == totalEvents)
+            std::cout << std::endl;
+    }
+    
+}
+========== run_efficiency.sh ==========
+#!/bin/bash
+# =============================================================================
+# run_efficiency.sh - one-command efficiency scan pipeline
+#
+# Runs the chain in the correct order:
+#   1. SIMULATION    bkg_scan.sh                -> Results/local_NNNN/ (raw Geant4)
+#   2. ANALYSIS      run_mult.sh (per run)      -> Results/local_NNNN/<SAVE>/,
+#                                                  Plots/local_NNNN/<SAVE>/histos.root
+#   3. COINCIDENCE   Coincidence.cc (per run)   -> $RES_DIR/coin_eff.csv
+#   4. EFFICIENCY    save_bkg_eff.C             -> $RES_DIR/bkg_eff.csv
+#   5. PLOTS         BkgEff.c                   -> $OUT_DIR/bkg_eff.png / .pdf
+#   6. ARCHIVE       move per-run outputs       -> $RES_DIR/local_NNNN, $OUT_DIR/local_NNNN
+#
+# Usage (from malta_simulation/):
+#   ./run_efficiency.sh               full chain (simulation + analysis + extraction)
+#   ./run_efficiency.sh --no-sim      skip the Geant4 scan (Results/local_NNNN exist)
+#   ./run_efficiency.sh --only-extract  only re-run steps 3-5 (CSVs + plots)
+#
+# The run list always comes from configs/bkg_rate.csv (run,bkgRateMean columns).
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+# ---- configuration (single place to edit) -----------------------------------
+SIM_FLAGS_CFG="flags_MP_EIC_224x512.cfg"              # passed to bkg_scan.sh
+ANALYSIS_CFG="analysis_flags_MP_EIC_224x512.cfg" # passed to run_mult.sh
+SAVE="analysis_results_MP"                    # analysis save name (all steps)
+THRESHOLD=200                            # analysis threshold in e-
+WINDOW_NS=36                                # coincidence time window in ns
+CSV="$SCRIPT_DIR/configs/bkg_rate.csv"
+RES_DIR="Results_pi1GeV_TR"                             # final results dir: CSVs + per-run trees/raw
+OUT_DIR="Plots_pi1GeV_TR"                               # final plots dir: bkg_eff.png/pdf + per-run histos
+# ------------------------------------------------------------------------------
+
+DO_SIM=true
+DO_ANALYSIS=true
+SEL_RUNS=()
+
+for arg in "$@"; do
+    case "$arg" in
+        --no-sim)        DO_SIM=false ;;
+        --only-extract)  DO_SIM=false; DO_ANALYSIS=false ;;
+        -h|--help)
+            sed -n '2,18p' "$0"; exit 0 ;;
+        *)
+            if [[ "$arg" =~ ^[0-9]+$ ]]; then
+                SEL_RUNS+=("$arg")
+            else
+                echo "Unknown option: $arg (use --no-sim, --only-extract, -h, or a run number)" >&2
+                exit 1
+            fi
+            ;;
+    esac
+done
+
+# Read the run list from configs/bkg_rate.csv (column 1)
+runs=()
+while IFS=',' read -r run rest || [ -n "$run" ]; do
+    case "$run" in ''|run) continue ;; esac
+    [[ "$run" =~ ^[0-9]+$ ]] && runs+=("$run")
+done < "$CSV"
+[ "${#runs[@]}" -gt 0 ] || { echo "ERROR: no runs found in $CSV" >&2; exit 1; }
+
+# Restrict to the selected runs, if any were given
+if [ "${#SEL_RUNS[@]}" -gt 0 ]; then
+    runs=("${SEL_RUNS[@]}")
+fi
+
+echo "============================================================================="
+echo " Efficiency scan: ${#runs[@]} run(s) | SAVE=$SAVE | thr=$THRESHOLD e- |"
+echo "                  window=$WINDOW_NS ns"
+echo "============================================================================="
+
+# 1. Simulation scan -----------------------------------------------------------
+if $DO_SIM; then
+    echo
+    echo "== [1/6] SIMULATION (bkg_scan.sh, cfg=$SIM_FLAGS_CFG) =="
+    if [ "${#SEL_RUNS[@]}" -gt 0 ]; then
+        BKG_SCAN_FLAGS="configs/$SIM_FLAGS_CFG" BKG_SCAN_CSV="$CSV" ./bkg_scan.sh "${SEL_RUNS[@]}"
+    else
+        BKG_SCAN_FLAGS="configs/$SIM_FLAGS_CFG" BKG_SCAN_CSV="$CSV" ./bkg_scan.sh
+    fi
+else
+    echo
+    echo "== [1/6] SIMULATION skipped (--no-sim) =="
+fi
+
+# 2. Analysis per run -----------------------------------------------------------
+if $DO_ANALYSIS; then
+    echo
+    echo "== [2/6] ANALYSIS (digitize + tracking + clustering + analysis) =="
+    for run in "${runs[@]}"; do
+        echo "----- run $run -----"
+        SAVE="$SAVE" CONFIG="$ANALYSIS_CFG" THRESHOLD="$THRESHOLD" ./run_mult.sh "$run"
+    done
+else
+    echo
+    echo "== [2/6] ANALYSIS skipped (--only-extract) =="
+fi
+
+# 3. Coincidence efficiency ----------------------------------------------------
+echo
+echo "== [3/6] COINCIDENCE EFFICIENCY -> $RES_DIR/coin_eff.csv =="
+SAVE="$SAVE" THRESHOLD="$THRESHOLD" WINDOW_NS="$WINDOW_NS" RES_DIR="$RES_DIR" \
+    bash plotting_scripts/run_coin_eff.sh "${runs[@]}"
+
+# 4. Per-plane signal efficiency vs background --------------------------------
+echo
+echo "== [4/6] SIGNAL EFFICIENCY -> $RES_DIR/bkg_eff.csv =="
+root -l -b -q "save_bkg_eff.C(\"$SAVE\", $THRESHOLD, \"$RES_DIR\", \"$OUT_DIR\")"
+
+# 5. Plots ---------------------------------------------------------------------
+echo
+echo "== [5/6] PLOTS -> $OUT_DIR/bkg_eff.png / bkg_eff.pdf =="
+root -l -b -q "plotting_scripts/BkgEff.c(1, \"$RES_DIR\", \"$OUT_DIR\")"
+
+# 6. Archive per-run outputs into the final dirs -------------------------------
+echo
+echo "== [6/6] ARCHIVE per-run outputs -> $RES_DIR / $OUT_DIR =="
+mkdir -p "$RES_DIR" "$OUT_DIR"
+{
+    echo "# Scan finalized on $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "SAVE=$SAVE"
+    echo "THRESHOLD=$THRESHOLD"
+    echo "WINDOW_NS=$WINDOW_NS"
+    echo "SIM_FLAGS_CFG=$SIM_FLAGS_CFG"
+    echo "ANALYSIS_CFG=$ANALYSIS_CFG"
+} > "$RES_DIR/scan_settings.txt"
+cp "$RES_DIR/scan_settings.txt" "$OUT_DIR/scan_settings.txt"
+for run in "${runs[@]}"; do
+    n=$(printf %04d "$run")
+    if [ -d "Results/local_$n" ]; then
+        rm -rf "$RES_DIR/local_$n"
+        mv "Results/local_$n" "$RES_DIR/local_$n"
+    fi
+    if [ -d "Plots/local_$n" ]; then
+        rm -rf "$OUT_DIR/local_$n"
+        mv "Plots/local_$n" "$OUT_DIR/local_$n"
+    fi
+done
+echo "   archived ${#runs[@]} run(s) into $RES_DIR and $OUT_DIR"
+
+echo
+echo "============================================================================="
+echo " Done."
+echo "   per-plane efficiency : $RES_DIR/bkg_eff.csv"
+echo "   coincidence efficiency: $RES_DIR/coin_eff.csv"
+echo "   plots                : $OUT_DIR/bkg_eff.png / $OUT_DIR/bkg_eff.pdf"
+echo "   per-run outputs      : $RES_DIR/local_NNNN, $OUT_DIR/local_NNNN"
+echo "============================================================================="
+
+========== run_mult.sh ==========
+#!/bin/bash
+# Wrapper around run_analysis_multiPlane.py
+# Usage: ./run_mult.sh <startRun> [endRun]   (also accepts a range like 1-12)
+# Override analysis settings via env: SAVE, CONFIG, THRESHOLD
+set -e
+
+SAVE="${SAVE:-analysis_results_MP}"
+CONFIG="${CONFIG:-analysis_flags_MP_EIC_Vlad.cfg}"
+THRESHOLD="${THRESHOLD:-100}"
+
+START="${1:?Usage: $0 <startRun> [endRun]}"
+END="${2:-}"
+
+if [ -n "$END" ]; then
+    RUNS="$START-$END"
+else
+    RUNS="$START"
+fi
+
+cd "$(dirname "$0")/"
+
+python run_analysis_multiPlane.py \
+    -s "$SAVE" \
+    -r "$RUNS" \
+    -i "$CONFIG" \
+    -thr "$THRESHOLD" \
+    -d -t -c -a
+========== run_analysis_multiPlane.py ==========
+import subprocess
+import argparse
+import os
+import glob
+
+parser = argparse.ArgumentParser()
+parser.add_argument("-r", "--run"         , help="Run number(s): single (2), comma list (2,4,6) or range (1-12)", type=str, required=True)
+parser.add_argument("-s", "--save"        , help="Save name"       , type = str         , required = True)
+parser.add_argument("-d", "--digitize"    , help="Digitize the raw data"                , action="store_true")
+parser.add_argument("-fHWC", "--fifoHWC"    , help="FIFO HWC MALTA3 "                   , action="store_true")
+parser.add_argument("-t", "--tracking"    , help="Track matching"                       , action="store_true")
+parser.add_argument("-c", "--clustering"  , help="Cluster the hits"                     , action="store_true")
+parser.add_argument("-C", "--calorimetry" , help="Calorimetry analysis"                 , action="store_true")
+parser.add_argument("-a", "--analysis"    , help="Analyze and generate plots"           , action="store_true")
+parser.add_argument("-p", "--proteus"     , help="Create to Proteus Merged file"        , action="store_true")
+parser.add_argument("-thr", "--threshold" , help="Threshold list"  , type= str          , required = False)
+parser.add_argument("-i", "--input"       , help="Input configuration .cfg", type = str , required = True)
+parser.add_argument("--build", help="Path to build directory", type=str, default="build")
+args=parser.parse_args()
+
+# Parse run numbers: support single values, comma lists and start-end ranges
+runNumbers = []
+for token in args.run.split(","):
+    token = token.strip()
+    if "-" in token:
+        start, end = token.split("-", 1)
+        start, end = int(start), int(end)
+        if start > end:
+            start, end = end, start
+        runNumbers.extend(range(start, end + 1))
+    else:
+        runNumbers.append(int(token))
+saveName   = args.save
+build_dir  = args.build
+
+# Pass the path for the config input as env variable
+config_name = args.input
+env = os.environ.copy()
+env["ANALYSIS_CONFIG"] = f"configs/{config_name}"
+print(f"ANALYSIS_CONFIG={env['ANALYSIS_CONFIG']}")
+
+def has_raw_input(config_name, runNumber):
+    inputPath = ""
+    fileName = ""
+    with open(f"configs/{config_name}") as f:
+        for line in f:
+            if line.startswith("inputPath"):
+                inputPath = line.split("=", 1)[1].strip()
+            elif line.startswith("fileName"):
+                fileName = line.split("=", 1)[1].strip()
+    return bool(glob.glob(f"{inputPath}_{runNumber:04d}/{fileName}_t*.root"))
+
+if not args.proteus:
+    thresholds = [float(t) for t in args.threshold.split(",")]
+
+    for runNumber in runNumbers:
+        if not has_raw_input(config_name, runNumber):
+            print(f"Warning: no raw input files for run {runNumber} - skipping.")
+            continue
+        for thr in thresholds:
+            if args.digitize:
+                command = [f"{build_dir}/run_DigitalProcessing", str(thr), str(runNumber), saveName, "0"]
+                subprocess.run(command, check=True, env=env)
+
+            if args.fifoHWC:
+                command = [f"{build_dir}/run_PRIOFIFOHWCProcessing", str(thr), str(runNumber), saveName]
+                subprocess.run(command, check=True, env=env)
+
+            if args.tracking:
+                command = [f"{build_dir}/run_Tracking", str(thr), str(runNumber), saveName]
+                subprocess.run(command, check=True, env=env)
+
+            if args.clustering:
+                command = [f"{build_dir}/run_Clustering", str(thr), str(runNumber), saveName]
+                subprocess.run(command, check=True, env=env)
+
+            if args.analysis:
+                command = [f"{build_dir}/run_Analysis", str(thr), str(runNumber), saveName]
+                subprocess.run(command, check=True, env=env)
+
+            if args.calorimetry:
+                command = [f"{build_dir}/run_Calorimetry", str(thr), str(runNumber), saveName]
+                subprocess.run(command, check=True, env=env)
+
+savePath = f"Plots/local_{runNumber:04d}/{saveName}"
+os.makedirs(savePath, exist_ok=True)
+command = f"cp configs/{config_name} {savePath}"
+print(f"Copying configuration file to: {savePath}")
+subprocess.run(command, shell = True, check = True)
+
+========== git diff ==========
