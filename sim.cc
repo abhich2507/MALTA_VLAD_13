@@ -79,6 +79,8 @@ int main (int argc, char** argv)
     std::string localPath = std::getenv("LOCAL_PATH");
     std::string localName = flags->outputPathLocal;
     flags->outputPathLocal = localPath + localName;
+    if (const char* simOut = std::getenv("SIM_OUTPUT_DIR"))
+        flags->outputPathLocal = localPath + simOut;
     std::string localMacro = flags->macroFileLocal;
     flags->macroFileLocal = localPath + "build/" + localMacro;
 

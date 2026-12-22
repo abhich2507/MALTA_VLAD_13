@@ -3,8 +3,8 @@
 # run_efficiency.sh - one-command efficiency scan pipeline
 #
 # Runs the chain in the correct order:
-#   1. SIMULATION    bkg_scan.sh                -> Results/local_NNNN/ (raw Geant4)
-#   2. ANALYSIS      run_mult.sh (per run)      -> Results/local_NNNN/<SAVE>/,
+#   1. SIMULATION    bkg_scan.sh                -> Results_pi1GeV_TR/local_NNNN/ (raw Geant4)
+#   2. ANALYSIS      run_mult.sh (per run)      -> Results_pi1GeV_TR/local_NNNN/<SAVE>/,
 #                                                  Plots/local_NNNN/<SAVE>/histos.root
 #   3. COINCIDENCE   Coincidence.cc (per run)   -> $RES_DIR/coin_eff.csv
 #   4. EFFICIENCY    save_bkg_eff.C             -> $RES_DIR/bkg_eff.csv
@@ -13,7 +13,7 @@
 #
 # Usage (from malta_simulation/):
 #   ./run_efficiency.sh               full chain (simulation + analysis + extraction)
-#   ./run_efficiency.sh --no-sim      skip the Geant4 scan (Results/local_NNNN exist)
+#   ./run_efficiency.sh --no-sim      skip the Geant4 scan (Results_pi1GeV_TR/local_NNNN exist)
 #   ./run_efficiency.sh --only-extract  only re-run steps 3-5 (CSVs + plots)
 #
 # The run list always comes from configs/bkg_rate.csv (run,bkgRateMean columns).
@@ -30,8 +30,11 @@ SAVE="analysis_results_MP"                    # analysis save name (all steps)
 THRESHOLD=200                            # analysis threshold in e-
 WINDOW_NS=36                                # coincidence time window in ns
 CSV="$SCRIPT_DIR/configs/bkg_rate.csv"
-RES_DIR="Results_pi1GeV_TR"                             # final results dir: CSVs + per-run trees/raw
-OUT_DIR="Plots_pi1GeV_TR"                               # final plots dir: bkg_eff.png/pdf + per-run histos
+RES_DIR="${RES_DIR:-Results_pi1GeV_TR}"                 # final results dir (override via env)
+OUT_DIR="${OUT_DIR:-Plots_pi1GeV_TR}"                   # final plots dir (override via env)
+export RES_DIR OUT_DIR
+export SIM_OUTPUT_DIR="$RES_DIR"                          # sim.cc: raw Geant4 output dir
+export ANALYSIS_INPUT_PATH="./$RES_DIR/local"             # analysis: raw input + tree output dir
 # ------------------------------------------------------------------------------
 
 DO_SIM=true
@@ -131,10 +134,8 @@ mkdir -p "$RES_DIR" "$OUT_DIR"
 cp "$RES_DIR/scan_settings.txt" "$OUT_DIR/scan_settings.txt"
 for run in "${runs[@]}"; do
     n=$(printf %04d "$run")
-    if [ -d "Results/local_$n" ]; then
-        rm -rf "$RES_DIR/local_$n"
-        mv "Results/local_$n" "$RES_DIR/local_$n"
-    fi
+    # Raw Geant4 + analysis trees now go directly into $RES_DIR, so they are
+    # not moved here. Only per-run plot outputs are archived into $OUT_DIR.
     if [ -d "Plots/local_$n" ]; then
         rm -rf "$OUT_DIR/local_$n"
         mv "Plots/local_$n" "$OUT_DIR/local_$n"

@@ -89,6 +89,11 @@ void LoadAnalysisFlagsFromFile(const std::string& filename, AnaFlags& flags)
         else if (key == "Analysis_XWidth") flags.Analysis_XWidth = std::stod(value);
         else if (key == "Analysis_YWidth") flags.Analysis_YWidth = std::stod(value);
     }
+
+    // Allow the run orchestrator to override directories without editing the
+    // config file. run_efficiency.sh sets these from RES_DIR / OUT_DIR.
+    if (const char* env = std::getenv("ANALYSIS_INPUT_PATH")) flags.inputPath = env;
+    if (const char* env = std::getenv("ANALYSIS_LOCAL_PATH")) flags.localPath = env;
 }
 
 void ConfigAnalysis()

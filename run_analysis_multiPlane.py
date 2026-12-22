@@ -40,14 +40,18 @@ env["ANALYSIS_CONFIG"] = f"configs/{config_name}"
 print(f"ANALYSIS_CONFIG={env['ANALYSIS_CONFIG']}")
 
 def has_raw_input(config_name, runNumber):
-    inputPath = ""
+    # Prefer the override exported by run_efficiency.sh (ANALYSIS_INPUT_PATH);
+    # otherwise fall back to the inputPath read from the config file.
+    inputPath = os.environ.get("ANALYSIS_INPUT_PATH")
     fileName = ""
     with open(f"configs/{config_name}") as f:
         for line in f:
-            if line.startswith("inputPath"):
+            if line.startswith("inputPath") and not inputPath:
                 inputPath = line.split("=", 1)[1].strip()
             elif line.startswith("fileName"):
                 fileName = line.split("=", 1)[1].strip()
+    if not inputPath:
+        return False
     return bool(glob.glob(f"{inputPath}_{runNumber:04d}/{fileName}_t*.root"))
 
 if not args.proteus:

@@ -14,7 +14,7 @@ int DigitalProcessing_multiPlane(double inputThreshold, int runNumber, std::stri
     auto start = std::chrono::high_resolution_clock::now();
     auto config = GetDigitalConfig();
     std::cout << "GetDigitalConfig done!" << std::endl;
-    ThresholdMap thresholdMap = generateThrMap(inputThreshold, runNumber, saveName, config, std::random_device{}());
+    ThresholdMap thresholdMap = generateThrMap(inputThreshold, runNumber, saveName, config, 12345u);
     std::cout << "generateThrMap done!" << std::endl;
     auto multiPlanes = CaloPreProcessing(inputThreshold, runNumber, saveName, config); 
     std::cout << "CaloPreProcessing done!" << std::endl;

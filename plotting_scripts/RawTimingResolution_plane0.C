@@ -185,6 +185,7 @@ void RawTimingResolution_plane0(int run = 0,
 
         double meanFull = h->GetMean();
         double rmsFull  = h->GetRMS();
+        
 
         double fitLo = FIT_MIN;
         double fitHi = FIT_MAX;

@@ -24,9 +24,9 @@ double ComputeModuleDelay(int module)
 {
     return (4 - (module %100)%4) * 8;
 }
-double ComputeFrontEndJitter(unsigned int seed, double charge)
+double ComputeFrontEndJitter(std::mt19937& gen, double charge)
 {
-    std::mt19937 gen(seed);
+    
     std::normal_distribution<double> gauss(0.0, GetFrontEndJitter(charge));
     return std::abs(gauss(gen));
 }
@@ -46,6 +46,7 @@ std::pair<EnergyMap, TimeMap> BuildEnergyTimeMap(std::vector<RawHit> rawHits)
 SortedTimeVector CorrectAndSortTimeMap(EnergyMap enMap, TimeMap timeMap, ThresholdMap thresholdMap , AnaFlags cfg, unsigned int seed)
 {
     SortedTimeVector sortedTimings;
+    std::mt19937 gen(seed);
     for (const auto& entry : enMap) 
     {
         const HitKey& key = entry.first;
@@ -59,7 +60,7 @@ SortedTimeVector CorrectAndSortTimeMap(EnergyMap enMap, TimeMap timeMap, Thresho
         double timing    = GetTimeWalk(entry.second, itThr->second, cfg.T, cfg.Tdiv, cfg.TrefThr, cfg.x0, cfg.n, cfg.t0);     
         //double timing = 0.0;
         timing += *std::max_element(it->second.begin(), it->second.end()) + ComputeGeometryDelay(key.y) + ComputeModuleDelay(key.plane)
-               + ComputeFrontEndJitter(seed, entry.second);
+               + ComputeFrontEndJitter(gen, entry.second);
         
         sortedTimings.emplace_back(entry.first,timing);
     }

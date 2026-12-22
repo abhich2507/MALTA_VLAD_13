@@ -28,9 +28,10 @@ fi
 
 make 2>&1 | tee -a sim.log
 $LOCAL_PATH/build/sim 2>&1 | tee -a sim.log
+OUT="${SIM_OUTPUT_DIR:-Results}"
 if [ -n "$RUN_NUM" ]; then
-    latest_dir=$(printf "../Results/local_%04d" "$RUN_NUM")
+    latest_dir=$(printf "../${OUT}/local_%04d" "$RUN_NUM")
 else
-    latest_dir=$(ls -d ../Results/local_* | sort -V | tail -n 1)
+    latest_dir=$(ls -d ../${OUT}/local_* | sort -V | tail -n 1)
 fi
 mv sim.log "$latest_dir/"

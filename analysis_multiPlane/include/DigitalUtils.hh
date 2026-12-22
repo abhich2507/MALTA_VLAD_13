@@ -8,10 +8,11 @@
 #include <vector>
 #include "DigitalProcessing_multiPlane.hh"
 #include "Tracking_multiPlane.hh"
+#include <random>
 
 double ComputeGeometryDelay(int row);
 double ComputeModuleDelay(int module);
-double ComputeFrontEndJitter(unsigned int seed, double charge);
+double ComputeFrontEndJitter(std::mt19937& gen, double charge);
 std::pair<EnergyMap, TimeMap> BuildEnergyTimeMap(std::vector<RawHit> rawHits);
 SortedTimeVector CorrectAndSortTimeMap(EnergyMap enMap, TimeMap timeMap, ThresholdMap thresholdMap , AnaFlags cfg, unsigned int seed);
 std::vector<WordBucket> AssignMALTA2WordBuckets(EnergyMap enMap, SortedTimeVector sortedTimings ,ThresholdMap thresholdMap, AnaFlags cfg);
